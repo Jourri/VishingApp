@@ -64,4 +64,8 @@ export class HistoryPage {
     if (this.selectedFilter === 'all') return this.items;
     return this.items.filter(i => i.status === this.selectedFilter);
   }
+
+  openItem(item: CallHistoryItem): void {
+    console.log('Selected history item:', item);
+  }
 }
