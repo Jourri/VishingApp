@@ -1,3 +1,4 @@
+
 .main-bg {
   --background: #0B0F17;
   color: #FFFFFF;
@@ -22,46 +23,75 @@
   }
 }
 
-.filter-pills {
+.filter-tabs {
   display: flex;
+  align-items: center;
   gap: 8px;
   margin-bottom: 20px;
+  flex-wrap: wrap;
   justify-content: flex-start;
 
-  .pill-btn {
+  .filter-btn {
     padding: 7px 16px;
-    border-radius: 20px;
+    border-radius: 999px;
     font-size: 13px;
     font-weight: 700;
     border: none;
     cursor: pointer;
-    transition: 0.2s;
-    background: #1E293B;
-    color: #94A3B8;
+    transition: all 0.2s ease;
 
-    &.active-all {
-      background: #2DD4BF;
-      color: #0B0F17;
+    &.all {
+      background: #1E293B;
+      color: #CBD5E1;
+
+      &.active {
+        background: #2DD4BF;
+        color: #0B0F17;
+      }
     }
 
-    &.danger-pill {
+    &.danger {
       background: #3B181C;
       color: #F87171;
-      &.active-filter { border: 1px solid #F87171; }
+
+      &.active {
+        background: #521F26;
+        color: #FCA5A5;
+        box-shadow: 0 0 0 1.5px #F87171;
+      }
     }
 
-    &.warning-pill {
+    &.warning {
       background: #3B2B14;
       color: #FBBF24;
-      &.active-filter { border: 1px solid #FBBF24; }
+
+      &.active {
+        background: #523B1A;
+        color: #FDE68A;
+        box-shadow: 0 0 0 1.5px #FBBF24;
+      }
     }
 
-    &.safe-pill {
+    &.safe {
       background: #12362B;
       color: #34D399;
-      &.active-filter { border: 1px solid #34D399; }
+
+      &.active {
+        background: #194B3B;
+        color: #6EE7B7;
+        box-shadow: 0 0 0 1.5px #34D399;
+      }
     }
   }
+}
+
+.empty-history-box {
+  background: #131A26;
+  border-radius: 16px;
+  padding: 20px;
+  text-align: center;
+  font-size: 13px;
+  color: #94A3B8;
 }
 
 .history-card {
@@ -73,6 +103,11 @@
   align-items: center;
   margin-bottom: 12px;
   cursor: pointer;
+  transition: transform 0.15s ease, background 0.15s ease;
+
+  &:hover {
+    background: #182130;
+  }
 
   .file-info {
     display: flex;
@@ -96,21 +131,34 @@
 
   .status-badge {
     padding: 5px 14px;
-    border-radius: 10px;
+    border-radius: 999px;
     font-size: 12px;
     font-weight: 700;
 
-    &.danger { background: #3B181C; color: #F87171; }
-    &.warning { background: #3B2B14; color: #FBBF24; }
-    &.safe { background: #12362B; color: #34D399; }
+    &.danger {
+      background: #3B181C;
+      color: #F87171;
+    }
+
+    &.warning {
+      background: #3B2B14;
+      color: #FBBF24;
+    }
+
+    &.safe {
+      background: #12362B;
+      color: #34D399;
+    }
   }
 }
 
 .bottom-nav {
   position: fixed;
   bottom: 0;
-  left: 0;
-  right: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 100%;
+  max-width: 420px;
   background: #0E131D;
   border-top: 1px solid #1E293B;
   display: flex;

@@ -1,34 +1,75 @@
 <ion-content [fullscreen]="true" class="main-bg">
   <div class="app-container" dir="rtl">
-    
     <div class="header-section">
       <h1>السجل</h1>
     </div>
 
     <!-- أزرار الفلترة -->
-    <div class="filter-pills">
-      <button class="pill-btn" [class.active-all]="selectedFilter === 'all'" (click)="setFilter('all')">الكل</button>
-      <button class="pill-btn danger-pill" [class.active-filter]="selectedFilter === 'danger'" (click)="setFilter('danger')">خطرة</button>
-      <button class="pill-btn warning-pill" [class.active-filter]="selectedFilter === 'warning'" (click)="setFilter('warning')">مشبوهة</button>
-      <button class="pill-btn safe-pill" [class.active-filter]="selectedFilter === 'safe'" (click)="setFilter('safe')">آمنة</button>
+    <div class="filter-tabs">
+      <button
+        type="button"
+        class="filter-btn all"
+        [class.active]="selectedFilter === 'all'"
+        (click)="selectedFilter = 'all'"
+      >
+        الكل
+      </button>
+
+      <button
+        type="button"
+        class="filter-btn danger"
+        [class.active]="selectedFilter === 'danger'"
+        (click)="selectedFilter = 'danger'"
+      >
+        خطرة
+      </button>
+
+      <button
+        type="button"
+        class="filter-btn warning"
+        [class.active]="selectedFilter === 'warning'"
+        (click)="selectedFilter = 'warning'"
+      >
+        مشبوهة
+      </button>
+
+      <button
+        type="button"
+        class="filter-btn safe"
+        [class.active]="selectedFilter === 'safe'"
+        (click)="selectedFilter = 'safe'"
+      >
+        آمنة
+      </button>
     </div>
 
-    <!-- قائمة المكالمات -->
-    <div class="history-list">
-      <div class="history-card" *ngFor="let call of filteredCalls" routerLink="/vishing">
-        <div class="file-info">
-          <span class="file-name">{{ call.name }}</span>
-          <span class="file-time">{{ call.time }}</span>
-        </div>
-        <span class="status-badge" [ngClass]="call.status">{{ call.label }}</span>
+    <!-- رسالة عند عدم وجود مكالمات -->
+    <div *ngIf="filteredItems.length === 0" class="empty-history-box">
+      لا توجد مكالمات مسجلة حالياً.
+    </div>
+
+    <!-- قائمة المكالمات المحللة -->
+    <div
+      class="history-card"
+      *ngFor="let item of filteredItems"
+      (click)="openItem?.(item)"
+    >
+      <div class="file-info">
+        <span class="file-name">{{ item.fileName }}</span>
+        <span class="file-time">
+          {{ item.timeLabel }} · {{ item.durationLabel }} ({{ item.riskPercentage }}%)
+        </span>
       </div>
-    </div>
 
+      <span class="status-badge" [ngClass]="item.status">
+        {{ item.label }}
+      </span>
+    </div>
   </div>
 
-  <!-- الشريط السفلي (بدون إعدادات) -->
+  <!-- الشريط السفلي الثابت -->
   <div class="bottom-nav" dir="rtl">
-  <div class="nav-item" routerLink="/vishing">الرئيسية</div>
-  <div class="nav-item active">السجل</div>
-</div>
+    <div class="nav-item" routerLink="/vishing">الرئيسية</div>
+    <div class="nav-item active">السجل</div>
+  </div>
 </ion-content>

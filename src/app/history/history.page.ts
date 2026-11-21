@@ -1,4 +1,4 @@
-import { Component, OnInit, CUSTOM_ELEMENTS_SCHEMA } from '@angular/core';
+/*import { Component, OnInit, CUSTOM_ELEMENTS_SCHEMA } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { RouterModule } from '@angular/router';
@@ -33,5 +33,35 @@ export class HistoryPage implements OnInit {
 
   setFilter(filter: string) {
     this.selectedFilter = filter;
+  }
+}
+  */
+
+import { Component } from '@angular/core';
+import { CommonModule } from '@angular/common';
+import { IonContent } from '@ionic/angular';
+import { RouterModule } from '@angular/router';
+import { CallAnalysisService, CallHistoryItem } from '../services/call-analysis.service';
+
+@Component({
+  selector: 'app-history',
+  templateUrl: './history.page.html',
+  styleUrls: ['./history.page.scss'],
+  standalone: true,
+  imports: [CommonModule, IonContent, RouterModule]
+})
+export class HistoryPage {
+  selectedFilter: 'all' | 'danger' | 'warning' | 'safe' = 'all';
+  items: CallHistoryItem[] = [];
+
+  constructor(private analysisService: CallAnalysisService) {
+    this.analysisService.history$.subscribe(data => {
+      this.items = data;
+    });
+  }
+
+  get filteredItems(): CallHistoryItem[] {
+    if (this.selectedFilter === 'all') return this.items;
+    return this.items.filter(i => i.status === this.selectedFilter);
   }
 }

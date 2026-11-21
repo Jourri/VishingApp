@@ -1,6 +1,6 @@
-<<ion-content [fullscreen]="true" class="main-bg">
+<ion-content [fullscreen]="true" class="main-bg">
   <div class="app-container" dir="rtl">
-    
+
     <!-- شاشة الرئيسية -->
     <div *ngIf="currentScreen === 'home'">
       <div class="header-section">
@@ -15,39 +15,34 @@
         </div>
         <h3>ارفع مكالمة للتحليل</h3>
         <p class="formats-text">MP3 · WAV · M4A</p>
-        
-        <!-- زر يفتح نافذة اختيار الملفات -->
-        <button class="select-btn" (click)="fileInput.click()">اختر ملف</button>
-        
-        <!-- مستعرض الملفات المخفي -->
-        <input #fileInput type="file" accept=".mp3,.wav,.m4a" style="display: none;" (change)="onFileSelected($event)">
+
+        <button class="select-btn" (click)="fileInput.click()">اختيار ملف</button>
+        <input
+          #fileInput
+          type="file"
+          accept=".mp3,.wav,.m4a"
+          style="display: none;"
+          (change)="onFileSelected($event)"
+        />
       </div>
 
-      <!-- آخر التحليلات -->
+      <!-- آخر التحليلات (حقيقية وتبدأ فارغة) -->
       <div class="section-title">آخر التحليلات</div>
-      
-      <div class="history-card" (click)="currentScreen = 'report'">
-        <div class="file-info">
-          <span class="file-name">مكالمة_بنك_3.01.mp3</span>
-          <span class="file-time">اليوم · 3:42 د</span>
-        </div>
-        <span class="status-badge danger">خطرة</span>
+
+      <div *ngIf="historyItems.length === 0" class="empty-history-box">
+        لا توجد تحليلات بعد. ارفعي ملفاً صوتياً ليبدأ التحليل ويظهر في السجل.
       </div>
 
-      <div class="history-card" (click)="currentScreen = 'report'">
+      <div
+        class="history-card"
+        *ngFor="let item of historyItems"
+        (click)="openHistoryReport(item)"
+      >
         <div class="file-info">
-          <span class="file-name">مكالمة_توصيل.wav</span>
-          <span class="file-time">أمس · 1:15 د</span>
+          <span class="file-name">{{ item.fileName }}</span>
+          <span class="file-time">{{ item.timeLabel }} · {{ item.durationLabel }}</span>
         </div>
-        <span class="status-badge warning">مشبوهة</span>
-      </div>
-
-      <div class="history-card" (click)="currentScreen = 'report'">
-        <div class="file-info">
-          <span class="file-name">مكالمة_عائلية.m4a</span>
-          <span class="file-time">قبل يومين · 6:08 د</span>
-        </div>
-        <span class="status-badge safe">آمِنة</span>
+        <span class="status-badge" [ngClass]="item.status">{{ item.label }}</span>
       </div>
     </div>
 
@@ -60,45 +55,57 @@
         <h2>تقرير التحليل</h2>
       </div>
 
-      <!-- حالة التحميل أثناء الانتظار من السيرفر -->
-      <div *ngIf="isLoading" style="text-align: center; padding: 40px 0;">
-        <ion-spinner name="crescent" style="width: 50px; height: 50px; color: #FF5A5F;"></ion-spinner>
-        <p style="margin-top: 15px; color: #666; font-weight: bold;">{{ riskSummaryText }}</p>
+      <!-- مؤشر التحليل المستمر كل 5 ثوانٍ -->
+      <div class="live-status-banner" *ngIf="isAnalyzingLive || isProcessingChunk">
+        <ion-spinner name="crescent"></ion-spinner>
+        <span>جاري تحليل المكالمة كل 5 ثوانٍ...</span>
       </div>
 
-      <!-- محتوى التقرير يظهر دائماً عند توفر البيانات -->
-      <div *ngIf="!isLoading || riskPercentage > 0">
-        <!-- دائرة الخطر -->
-        <div class="risk-circle-card">
-          <div class="progress-ring">
-            <span class="percentage">{{ riskPercentage }}%</span>
-          </div>
-          <div class="risk-level-label">مستوى الخطر</div>
+      <!-- دائرة الخطر الديناميكية -->
+      <div class="risk-circle-card" [ngClass]="'risk-' + riskStatus">
+        <div class="progress-ring" [style.borderColor]="getRiskColor()">
+          <span class="percentage" [style.color]="getRiskColor()">{{ riskPercentage }}%</span>
+        </div>
+        <div class="risk-level-label">مستوى الخطر ({{ riskLabel }})</div>
+      </div>
+
+      <!-- تفاصيل التهديد -->
+      <div class="threat-alert-box" [ngClass]="'alert-' + riskStatus">
+        <p>{{ riskSummaryText }}</p>
+      </div>
+
+      <!-- نص المكالمة وفقاعات الحوار (المتصل / المستقبل) -->
+      <div class="transcript-section">
+        <h3>نص المكالمة</h3>
+        <div *ngIf="transcriptLines.length === 0" class="empty-transcript">
+          بانتظار استخراج أول مقطع صوتي...
         </div>
 
-        <!-- تفاصيل التهديد -->
-        <div class="threat-alert-box">
-          <p>{{ riskSummaryText }}</p>
+        <div
+          *ngFor="let line of transcriptLines"
+          class="chat-bubble"
+          [ngClass]="line.speaker === 'المستقبل' ? 'receiver' : 'call'"
+        >
+          <small class="time-badge">{{ line.timeRange }}</small>
+          <div><strong>{{ line.speaker }}:</strong> {{ line.text }}</div>
         </div>
+      </div>
 
-        <!-- نص المكالمة (تم التعديل لعرض الكائنات بشكل صحيح بدون استخدام innerHTML المعلق) -->
-        <div class="transcript-section">
-          <h3>نص المكالمة</h3>
-          <div *ngFor="let item of transcriptLines" class="chat-bubble call">
-            <strong>{{ item.speaker }}:</strong> {{ item.text }}
-          </div>
-        </div>
-
-        <!-- التكتيكات المكتشفة -->
-        <div class="tactics-tags">
-          <span class="tag" *ngFor="let tactic of detectedTactics">{{ tactic.label }}</span>
-        </div>
+      <!-- التكتيكات المكتشفة -->
+      <div class="tactics-tags" *ngIf="detectedTactics.length > 0">
+        <span
+          class="tag"
+          [ngClass]="'tag-' + tactic.type"
+          *ngFor="let tactic of detectedTactics"
+        >
+          {{ tactic.label }}
+        </span>
       </div>
 
       <!-- أزرار الإجراءات -->
       <div class="report-actions">
         <button class="action-btn outline" (click)="saveReport()">حفظ</button>
-        <button class="action-btn solid" (click)="currentScreen='home'">مشاركة التقرير</button>
+        <button class="action-btn solid" (click)="currentScreen = 'home'">العودة للرئيسية</button>
       </div>
     </div>
 

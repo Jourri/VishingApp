@@ -1,14 +1,15 @@
-from fastapi import FastAPI, UploadFile, File, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-import shutil
 import os
-import torch
+import re
+import shutil
+import tempfile
+import numpy as np
+import soundfile as sf
 import whisper
-from transformers import AutoTokenizer, AutoModelForSequenceClassification
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI(title="Vishing Detection API - Integrated", version="2.0")
+app = FastAPI(title="Vishing Real-Time Chunk Analyzer")
 
-# تفعيل الـ CORS
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -17,74 +18,183 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-UPLOAD_DIR = "temp_audios"
-os.makedirs(UPLOAD_DIR, exist_ok=True)
+# تحميل نموذج Whisper مرة واحدة عند تشغيل السيرفر
+whisper_model = whisper.load_model("base")
+CHUNK_DURATION_SEC = 5.0
 
-# 1. تحميل نماذج الذكاء الاصطناعي مرة واحدة عند تشغيل الخادم
-print("جاري تحميل نماذج الذكاء الاصطناعي (Whisper & AraBERT)...")
-whisper_model = whisper.load_model("base")  # يمكنك تغيير الحجم حسب إمكانيات الجهاز (tiny, base, small)
 
-# إذا كان لديك مسار لنموذج AraBERT المدرب مسبقاً:
-# MODEL_PATH = "path_to_your_trained_arabert"
-# tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH)
-# bert_model = AutoModelForSequenceClassification.from_pretrained(MODEL_PATH)
-print("تم تحميل النماذج بنجاح!")
+def split_sentences_with_speaker(text: str, last_speaker: str = "المتصل"):
+    """
+    تقسيم النص عند انتهاء كل جملة (؟ . !) وتحديد المتحدث (المتصل / المستقبل)
+    """
+    clean_text = text.strip()
+    if not clean_text:
+        return [], last_speaker
 
-import tempfile
+    raw_parts = re.split(r'(?<=[؟?!.])\s+', clean_text)
+    sentences = [p.strip() for p in raw_parts if p.strip()]
 
-import tempfile
-import soundfile as sf
-import numpy as np
+    receiver_starters = (
+        "وش", "ايش", "إيش", "ليش", "كيف", "مين", "من معي", "ما فهمت",
+        "ألو", "الو", "نعم", "لا", "طيب", "تمام", "صحيح", "متأكد", "يعني", "شلون"
+    )
 
-@app.post("/api/analyze")
-async def analyze_call(file: UploadFile = File(...)):
+    turns = []
+    current_speaker = last_speaker
+
+    for idx, sentence in enumerate(sentences):
+        words = sentence.split()
+        is_short_reply = len(words) <= 7 and (
+            sentence.endswith("؟") or sentence.endswith("?") or sentence.startswith(receiver_starters)
+        )
+
+        if idx == 0:
+            if is_short_reply and last_speaker == "المتصل":
+                current_speaker = "المستقبل"
+            else:
+                current_speaker = "المتصل"
+        else:
+            prev_sentence = sentences[idx - 1]
+            if prev_sentence.endswith(("؟", "?")) or is_short_reply:
+                current_speaker = "المستقبل" if current_speaker == "المتصل" else "المتصل"
+            elif current_speaker == "المستقبل":
+                current_speaker = "المتصل"
+
+        turns.append({
+            "speaker": current_speaker,
+            "text": sentence
+        })
+
+    return turns, current_speaker
+
+
+def evaluate_segment_risk(cumulative_text: str):
+    """
+    تقييم نسبة الخطر والتكتيكات بناءً على النص المستخرج فعلياً
+    """
+    tactics = []
+    score = 10
+    text = cumulative_text.lower()
+
+    impersonation_terms = [
+        "بنك", "البنك", "مصرف", "الراجحي", "الأهلي", "الاهلي", "الإنماء",
+        "المركزي", "أبشر", "ابشر", "نفاذ", "مؤسسة النقد", "خدمة العملاء", "موظف"
+    ]
+    if any(term in text for term in impersonation_terms):
+        score += 28
+        tactics.append("انتحال صفة")
+
+    financial_otp_terms = [
+        "رمز", "كود", "تحقق", "otp", "الرقم السري", "كلمة المرور",
+        "تحول", "تحويل", "حساب", "بطاقة", "رسوم", "رسون", "مبلغ", "دينار", "ريال", "دولار"
+    ]
+    if any(term in text for term in financial_otp_terms):
+        score += 32
+        tactics.append("طلب تحويل / بيانات")
+
+    urgency_lure_terms = [
+        "الحين", "فوراً", "فورا", "الان", "الآن", "بكرة", "بكره", "اليوم",
+        "إيقاف", "ايقاف", "تجميد", "مبروك", "ربحت", "السحب", "جائزة", "اوتماتيكي", "أوتوماتيكي"
+    ]
+    if any(term in text for term in urgency_lure_terms):
+        score += 22
+        tactics.append("استعجال / إغراء")
+
+    if text.strip() and score == 10:
+        score = 15
+
+    risk_percentage = min(score, 98)
+
+    if risk_percentage >= 70:
+        status = "danger"
+        label = "خطرة"
+        threat = "تحذير عالي الخطورة: رصد محاولة احتيال مالي أو انتحال صفة."
+    elif risk_percentage >= 40:
+        status = "warning"
+        label = "مشبوهة"
+        threat = "تنبيه: توجد مؤشرات احتيال أو طلبات مالية تستدعي الحذر."
+    else:
+        status = "safe"
+        label = "آمِنة"
+        threat = "لا توجد مؤشرات احتيال واضحة حتى هذه اللحظة."
+
+    return risk_percentage, status, label, threat, tactics
+
+
+@app.post("/api/analyze-chunk")
+async def analyze_chunk(
+    file: UploadFile = File(...),
+    chunk_index: int = Form(0),
+    cumulative_text: str = Form(""),
+    last_speaker: str = Form("المتصل")
+):
+    temp_path = None
     try:
-        print(f"-> تم استلام طلب تحليل لملف: {file.filename}")
-        
-        # حفظ الملف المؤقت
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as temp_file:
-            shutil.copyfileobj(file.file, temp_file)
-            temp_file_path = temp_file.name
+        suffix = os.path.splitext(file.filename or "audio.wav")[1] or ".wav"
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+            shutil.copyfileobj(file.file, tmp)
+            temp_path = tmp.name
 
-        print("-> جاري تفريغ الصوت عبر نموذج Whisper...")
-        
-        # قراءة الصوت وتحويله لمصفوفة رقمية لتجنب خطأ FFmpeg
-        audio_data, samplerate = sf.read(temp_file_path)
-        if len(audio_data.shape) > 1:
-            audio_data = np.mean(audio_data, axis=1)
-        audio_data = audio_data.astype(np.float32)
+        # قراءة الجزء المطلوب فقط من الملف الصوتي لتسريع الاستجابة الفورية
+        with sf.SoundFile(temp_path) as audio_file:
+            samplerate = audio_file.samplerate
+            total_samples = len(audio_file)
+            total_duration = total_samples / float(samplerate) if samplerate > 0 else 0.0
 
-        # تفريغ النص الحقيقي من المكالمة عبر Whisper
-        result = whisper_model.transcribe(audio_data, language="ar")
-        extracted_text = result.get("text", "").strip()
-        print(f"-> النص الحقيقي المستخرج من المكالمة: {extracted_text}")
+            start_sec = chunk_index * CHUNK_DURATION_SEC
+            end_sec = min(start_sec + CHUNK_DURATION_SEC, total_duration)
 
-        # تنظيف الملف المؤقت
-        if os.path.exists(temp_file_path):
-            os.remove(temp_file_path)
+            if start_sec >= total_duration or total_samples == 0:
+                return {
+                    "done": True,
+                    "has_more": False,
+                    "chunk_index": chunk_index,
+                    "text": "",
+                    "turns": [],
+                    "last_speaker": last_speaker,
+                    "total_duration": round(total_duration, 1)
+                }
 
-        # إرسال النص الحقيقي المستخرج من المكالمة للواجهة
-        analysis_result = {
-            "filename": file.filename,
-            "risk_percentage": 85,  # نسبة تقريبية لتحليل التهديد
-            "status": "danger",
-            "threat": "تم تحليل المكالمة الصوتية واستخراج محتواها الفعلي.",
-            "transcript": [
-                {"speaker": "المتصل (من المكالمة)", "text": extracted_text}
-            ],
-            "tactics": ["احتيال صوتي محتمل", "تحليل محتوى المكالمة"]
+            start_sample = int(start_sec * samplerate)
+            frames_to_read = int((end_sec - start_sec) * samplerate)
+
+            audio_file.seek(start_sample)
+            segment_audio = audio_file.read(frames=frames_to_read, dtype="float32")
+
+        if len(segment_audio.shape) > 1:
+            segment_audio = np.mean(segment_audio, axis=1)
+        segment_audio = segment_audio.astype(np.float32)
+
+        segment_text = ""
+        if len(segment_audio) > 0:
+            result = whisper_model.transcribe(segment_audio, language="ar", fp16=False)
+            segment_text = (result.get("text") or "").strip()
+
+        turns, updated_last_speaker = split_sentences_with_speaker(segment_text, last_speaker)
+        updated_cumulative = f"{cumulative_text} {segment_text}".strip()
+
+        risk_percentage, status, label, threat, tactics = evaluate_segment_risk(updated_cumulative)
+        has_more = end_sec < total_duration
+
+        return {
+            "done": not has_more,
+            "has_more": has_more,
+            "chunk_index": chunk_index,
+            "start_sec": round(start_sec, 1),
+            "end_sec": round(end_sec, 1),
+            "total_duration": round(total_duration, 1),
+            "text": segment_text,
+            "turns": turns,
+            "last_speaker": updated_last_speaker,
+            "risk_percentage": risk_percentage,
+            "status": status,
+            "label": label,
+            "threat": threat,
+            "tactics": tactics
         }
 
-        return analysis_result
-
     except Exception as e:
-        print(f"خطأ أثناء المعالجة: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"خطأ أثناء المعالجة: {str(e)}")
-    
-@app.get("/")
-def home():
-    return {"message": "Vishing Detection API with Whisper & AraBERT is running!"}
-
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run("app:app", host="127.0.0.1", port=8000, reload=True)
+        raise HTTPException(status_code=500, detail=f"خطأ في تحليل المقطع: {str(e)}")
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
