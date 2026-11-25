@@ -79,3 +79,4 @@ Thumbs.db
 /android/**/build/
 /android/local.properties
 /android/.idea/
+AraBERT_Model/
