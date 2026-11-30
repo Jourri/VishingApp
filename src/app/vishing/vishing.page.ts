@@ -212,8 +212,9 @@ export class VishingPage implements OnDestroy {
   private totalDurationSec: number = 0;
 
   //private readonly apiUrl = 'http://127.0.0.1:8000/api/analyze-chunk';
+  //private readonly apiUrl = 'https://zippy-clapper-oversleep.ngrok-free.dev/api/analyze-chunk';
   private readonly apiUrl = 'https://zippy-clapper-oversleep.ngrok-free.dev/api/analyze-chunk';
-
+  
   constructor(
     private http: HttpClient,
     private analysisService: CallAnalysisService,
