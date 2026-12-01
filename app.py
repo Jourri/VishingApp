@@ -10,7 +10,6 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from transformers import (
     AutoModelForSequenceClassification,
-    AutoModelForTokenClassification,
     AutoTokenizer,
 )
 
@@ -30,15 +29,7 @@ TARGET_SAMPLE_RATE = 16000
 CHUNK_DURATION_SEC = float(os.getenv("CHUNK_DURATION_SEC", "10.0"))
 MIN_CHUNK_DURATION_SEC = float(os.getenv("MIN_CHUNK_DURATION_SEC", "1.0"))
 
-SAUDI_INITIAL_PROMPT = (
-    "مكالمة هاتفية باللهجة السعودية العامية. "
-    "المتصل والمستقبل يتحدثان باللهجة السعودية. "
-    "مصطلحات مهمة: البنك، الحساب البنكي، البطاقة، "
-    "التحويل، تحويل الأموال، ريال، ألف ريال، "
-    "رمز التحقق، الرقم السري، كلمة المرور، "
-    "تأمين السيارة، التغطية، الموقع، تمام، أشيك، "
-    "الإيجار، متاح، الجائزة، الاحتيال."
-)
+SAUDI_INITIAL_PROMPT = "محادثة هاتفية باللغة العربية باللهجة السعودية العامية."
 
 print(f"Loading Whisper model: {WHISPER_MODEL_NAME}...")
 whisper_model = whisper.load_model(WHISPER_MODEL_NAME)
@@ -67,15 +58,9 @@ DEFAULT_LABEL_NAMES = {
 
 NON_RISK_LABELS = {"normal", "عادي", "طبيعي", "safe"}
 
-TACTIC_WEIGHTS = {
-    "Impersonation": 28,
-    "Threat": 28,
-    "Urgency": 22,
-    "OTP_Request": 36,
-    "Payment_Request": 36,
-}
-
-LABEL_THRESHOLD = float(os.getenv("LABEL_THRESHOLD", "0.16"))
+LABEL_THRESHOLD = float(os.getenv("LABEL_THRESHOLD", "0.50"))
+if not 0.40 <= LABEL_THRESHOLD <= 0.70:
+    raise ValueError("LABEL_THRESHOLD must be between 0.40 and 0.70")
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(f"Loading AraBERT classifier from: {ARABERT_MODEL_DIR} on {device}...")
@@ -85,102 +70,27 @@ arabert_model = AutoModelForSequenceClassification.from_pretrained(
 ).to(device)
 arabert_model.eval()
 
-# 3) إعداد نموذج المصحح اللغوي من Hugging Face
-SPELL_MODEL_NAME = os.getenv("SPELL_MODEL_NAME", "mahmoudalrefaey/AraSpellX")
-spell_tokenizer = None
-spell_model = None
+# The label order matches the Stage 2 training columns.
+if arabert_model.config.num_labels != len(DEFAULT_LABEL_NAMES):
+    raise ValueError("Expected six AraBERT output labels")
 
-try:
-    print(f"Loading spelling correction model: {SPELL_MODEL_NAME}...")
-    spell_tokenizer = AutoTokenizer.from_pretrained(SPELL_MODEL_NAME)
-    spell_model = AutoModelForTokenClassification.from_pretrained(SPELL_MODEL_NAME).to(device)
-    spell_model.eval()
-except Exception as e:
-    print(f"Warning: Could not load spelling model '{SPELL_MODEL_NAME}': {e}")
-    spell_tokenizer = None
-    spell_model = None
-
-
-def has_excessive_repetition(text: str) -> bool:
-    """كشف التكرار غير الطبيعي للكلمات المتتالية"""
-    words = text.split()
-    if len(words) < 4:
-        return False
-    for i in range(len(words) - 1):
-        if words[i] == words[i + 1]:
-            return True
-    return False
-
-
-def apply_character_edits(text: str, pred_ids, id2label: dict) -> str:
-    """تطبيق تعديلات المحارف بحذر لتجنب التكرار أو تشويه النص"""
-    if not text:
-        return ""
-
-    non_space_indices = [i for i, ch in enumerate(text) if not ch.isspace()]
-    if not non_space_indices or not pred_ids:
-        return text
-
-    edit_map = {}
-    usable_len = min(len(pred_ids), len(non_space_indices))
-
-    for idx in range(usable_len):
-        label = str(id2label.get(int(pred_ids[idx]), id2label.get(str(pred_ids[idx]), "KEEP")))
-        # تجنب الإضافات التي قد تسبب تكراراً في الكلمات أو الحروف
-        if label.startswith("INSERT_BEFORE_") or label.startswith("INSERT_AFTER_"):
-            continue
-        edit_map[non_space_indices[idx]] = label
-
-    result_chars = []
-    for i, ch in enumerate(text):
-        edit = edit_map.get(i, "KEEP")
-        if edit == "DEL" or edit.startswith("DEL"):
-            continue
-        elif edit.startswith("REPLACE_"):
-            replacement = edit.replace("REPLACE_", "", 1).strip()
-            result_chars.append(replacement if replacement else ch)
-        else:
-            result_chars.append(ch)
-
-    rebuilt = "".join(result_chars).strip()
-    if not rebuilt or has_excessive_repetition(rebuilt):
-        return text
-    return rebuilt
-
-
-def correct_arabic_spelling(text: str) -> str:
-    """تصحيح الأخطاء الإملائية العربية بشكل عام عبر نموذج Hugging Face"""
-    if not text or not text.strip() or spell_model is None or spell_tokenizer is None:
-        return text
-
-    try:
-        inputs = spell_tokenizer(
-            text,
-            return_tensors="pt",
-            truncation=True,
-            max_length=512,
-        ).to(device)
-
-        with torch.no_grad():
-            outputs = spell_model(**inputs)
-            pred_ids = torch.argmax(outputs.logits, dim=-1).squeeze(0).detach().cpu().tolist()
-
-        id2label = getattr(spell_model.config, "id2label", None) or {}
-        if id2label:
-            corrected = apply_character_edits(text, pred_ids, id2label)
-            return corrected.strip() or text
-
-        return text
-    except Exception as e:
-        print(f"Spelling correction fallback due to: {e}")
-        return text
+for idx, expected in DEFAULT_LABEL_NAMES.items():
+    actual = arabert_model.config.id2label.get(idx, f"LABEL_{idx}")
+    if actual not in (expected, f"LABEL_{idx}"):
+        raise ValueError(f"Unexpected AraBERT label order: {idx}: {actual}")
 
 
 def get_label_name(index: int) -> str:
-    cfg_label = arabert_model.config.id2label.get(index) or arabert_model.config.id2label.get(str(index))
-    if cfg_label and not str(cfg_label).startswith("LABEL_"):
-        return str(cfg_label)
-    return DEFAULT_LABEL_NAMES.get(index, f"LABEL_{index}")
+    return DEFAULT_LABEL_NAMES[index]
+
+
+def preprocess_for_arabert(text: str) -> str:
+    text = re.sub(r"[\u064B-\u065F\u0670]", "", str(text))
+    text = text.replace("ـ", "")
+    text = re.sub(r"[أإآ]", "ا", text)
+    text = text.replace("ى", "ي")
+    text = re.sub(r"[^\u0600-\u06FFa-zA-Z0-9\s]", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def collapse_repeated_words(text: str, max_repeats: int = 2) -> str:
@@ -224,7 +134,7 @@ def clean_arabic_text(text: str, normalize_letters: bool = False) -> str:
     # إزالة التشكيل الزائد لضمان نظافة الحروف في العرض والتصنيف
     cleaned = re.sub(r"[\u064B-\u065F\u0670]", "", cleaned)
     # إزالة الرموز غير المرغوبة
-    cleaned = re.sub(r"[^\u0600-\u06FF0-9\s؟?!.,،؛:()\-]", " ", cleaned)
+    cleaned = re.sub(r"[^\u0600-\u06FFa-zA-Z0-9\s؟?!.,،؛:()\-]", " ", cleaned)
 
     if normalize_letters:
         cleaned = normalize_arabic_letters(cleaned)
@@ -309,78 +219,62 @@ def split_sentences_with_speaker(text: str, last_speaker: str = "المتصل"):
 
 
 def predict_with_arabert(text: str):
-    """تشغيل نموذج AraBERT متعدد التسميات وإرجاع احتمالات الفئات"""
-    if not text.strip():
+    """Use the same preprocessing and token length as Stage 2."""
+    text = preprocess_for_arabert(text)
+    if not text:
         return {}
 
-    max_len = min(int(getattr(arabert_model.config, "max_position_embeddings", 512) or 512), 512)
     encoded = arabert_tokenizer(
         text,
         truncation=True,
-        max_length=max_len,
-        padding=True,
-        return_tensors="pt"
+        max_length=128,
+        padding="max_length",
+        return_tensors="pt",
     ).to(device)
 
-    with torch.no_grad():
+    with torch.inference_mode():
         outputs = arabert_model(**encoded)
-        probs = torch.sigmoid(outputs.logits).squeeze(0).detach().cpu().numpy()
+        probs = torch.sigmoid(outputs.logits).squeeze(0).cpu().tolist()
 
-    scores_by_label = {}
-    for idx, prob in enumerate(probs):
-        label_name = get_label_name(idx)
-        scores_by_label[label_name] = float(prob)
-
-    return scores_by_label
+    return {get_label_name(i): float(p) for i, p in enumerate(probs)}
 
 
 def evaluate_segment_risk(cumulative_text: str):
-    """
-    تقييم نسبة الخطر والتكتيكات بالاعتماد على نموذج AraBERT المدرب
-    """
-    if not cumulative_text.strip():
-        return 0, "safe", "آمِنة", "لا توجد مؤشرات احتيال واضحة حتى هذه اللحظة.", [], {}
+    """Classify distinct sentences separately and retain strongest evidence."""
+    parts = re.split(r"[.!؟?؛،]+|\n+", cumulative_text)
+    sentences = list(dict.fromkeys(
+        cleaned for part in parts
+        if (cleaned := preprocess_for_arabert(part))
+    ))
+    label_probs = {}
+    for sentence in sentences:
+        scores = predict_with_arabert(sentence)
+        for name, probability in scores.items():
+            label_probs[name] = max(label_probs.get(name, 0.0), probability)
 
-    label_probs = predict_with_arabert(cumulative_text)
+    risk_probs = {
+        name: probability for name, probability in label_probs.items()
+        if name.lower() not in NON_RISK_LABELS
+    }
+    detected_tactics = [
+        name for name, probability in risk_probs.items()
+        if probability >= LABEL_THRESHOLD
+    ]
+    risk_percentage = round(100 * max(risk_probs.values(), default=0.0))
 
-    detected_tactics = []
-    weighted_score = 12.0
-
-    for label_name, prob in label_probs.items():
-        if label_name.lower() in NON_RISK_LABELS:
-            continue
-        if prob >= LABEL_THRESHOLD:
-            detected_tactics.append(label_name)
-            weight = TACTIC_WEIGHTS.get(label_name, 25)
-            normalized_conf = min(1.0, max(prob / max(LABEL_THRESHOLD * 1.6, 0.25), 0.65))
-            weighted_score += weight * normalized_conf
-
-    if detected_tactics:
-        weighted_score = max(weighted_score, 36.0)
+    # Match the existing frontend boundaries (40 / 70).
+    if not label_probs:
+        status, label = "safe", "آمِنة"
+        threat = "لا يوجد نص واضح كافٍ لتقييم الخطر."
+    elif risk_percentage >= 70:
+        status, label = "danger", "خطرة"
+        threat = "تم رصد مؤشرات قوية تستدعي الحذر والتحقق من هوية المتصل."
+    elif risk_percentage >= 40:
+        status, label = "warning", "مشبوهة"
+        threat = "توجد مؤشرات محتملة تستدعي التحقق."
     else:
-        risk_tactic_probs = [
-            prob for name, prob in label_probs.items() if name.lower() not in NON_RISK_LABELS
-        ]
-        max_risk_prob = max(risk_tactic_probs) if risk_tactic_probs else 0.0
-        if max_risk_prob >= 0.10:
-            weighted_score = 15.0 + (max_risk_prob * 115.0)
-        else:
-            weighted_score = 15.0
-
-    risk_percentage = int(min(round(weighted_score), 98))
-
-    if risk_percentage >= 65:
-        status = "danger"
-        label = "خطرة"
-        threat = "تحذير عالي الخطورة: رصد محاولة احتيال مالي أو انتحال صفة."
-    elif risk_percentage >= 35:
-        status = "warning"
-        label = "مشبوهة"
-        threat = "تنبيه: توجد مؤشرات احتيال أو طلبات مالية تستدعي الحذر."
-    else:
-        status = "safe"
-        label = "آمِنة"
-        threat = "لا توجد مؤشرات احتيال واضحة حتى هذه اللحظة."
+        status, label = "safe", "آمِنة"
+        threat = "لم يرصد النموذج مؤشرات احتيال قوية في النص المتاح."
 
     return risk_percentage, status, label, threat, detected_tactics, label_probs
 
@@ -422,7 +316,7 @@ async def analyze_chunk(
 
             if (end_sec - start_sec) < MIN_CHUNK_DURATION_SEC:
                 risk_percentage, status, label, threat, tactics, label_probs = evaluate_segment_risk(
-                    clean_arabic_text(cumulative_text, normalize_letters=True)
+                    cumulative_text
                 )
                 return {
                     "done": True,
@@ -466,8 +360,7 @@ async def analyze_chunk(
                 compression_ratio_threshold=2.2
             )
             raw_text = (result.get("text") or "").strip()
-            corrected_raw = correct_arabic_spelling(raw_text)
-            segment_text = clean_arabic_text(corrected_raw, normalize_letters=False)
+            segment_text = clean_arabic_text(raw_text, normalize_letters=False)
 
         turns, updated_last_speaker = split_sentences_with_speaker(segment_text, last_speaker)
 
@@ -478,10 +371,7 @@ async def analyze_chunk(
                 deduped_turns.append(t)
         turns = deduped_turns
 
-        arabert_input = clean_arabic_text(
-            f"{cumulative_text} {segment_text}".strip(),
-            normalize_letters=True,
-        )
+        arabert_input = f"{cumulative_text}\n{segment_text}".strip()
 
         risk_percentage, status, label, threat, tactics, label_probs = evaluate_segment_risk(
             arabert_input
