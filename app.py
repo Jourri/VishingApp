@@ -8,7 +8,11 @@ import torch
 import whisper
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from transformers import AutoModelForSequenceClassification, AutoTokenizer
+from transformers import (
+    AutoModelForSequenceClassification,
+    AutoModelForTokenClassification,
+    AutoTokenizer,
+)
 
 app = FastAPI(title="Vishing Real-Time Chunk Analyzer")
 
@@ -20,10 +24,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# 1) إعدادات Whisper
-WHISPER_MODEL_NAME = os.getenv("WHISPER_MODEL", "small")
+# 1) إعدادات Whisper (يمكن تعيين WHISPER_MODEL=large-v3 أو medium أو small)
+WHISPER_MODEL_NAME = os.getenv("WHISPER_MODEL", "medium")
 TARGET_SAMPLE_RATE = 16000
-CHUNK_DURATION_SEC = float(os.getenv("CHUNK_DURATION_SEC", "7.0"))
+CHUNK_DURATION_SEC = float(os.getenv("CHUNK_DURATION_SEC", "10.0"))
 MIN_CHUNK_DURATION_SEC = float(os.getenv("MIN_CHUNK_DURATION_SEC", "1.0"))
 
 SAUDI_INITIAL_PROMPT = (
@@ -32,6 +36,7 @@ SAUDI_INITIAL_PROMPT = (
     "مصطلحات مهمة: البنك، الحساب البنكي، البطاقة، "
     "التحويل، تحويل الأموال، ريال، ألف ريال، "
     "رمز التحقق، الرقم السري، كلمة المرور، "
+    "تأمين السيارة، التغطية، الموقع، تمام، أشيك، "
     "الإيجار، متاح، الجائزة، الاحتيال."
 )
 
@@ -79,6 +84,96 @@ arabert_model = AutoModelForSequenceClassification.from_pretrained(
     ARABERT_MODEL_DIR, local_files_only=True
 ).to(device)
 arabert_model.eval()
+
+# 3) إعداد نموذج المصحح اللغوي من Hugging Face
+SPELL_MODEL_NAME = os.getenv("SPELL_MODEL_NAME", "mahmoudalrefaey/AraSpellX")
+spell_tokenizer = None
+spell_model = None
+
+try:
+    print(f"Loading spelling correction model: {SPELL_MODEL_NAME}...")
+    spell_tokenizer = AutoTokenizer.from_pretrained(SPELL_MODEL_NAME)
+    spell_model = AutoModelForTokenClassification.from_pretrained(SPELL_MODEL_NAME).to(device)
+    spell_model.eval()
+except Exception as e:
+    print(f"Warning: Could not load spelling model '{SPELL_MODEL_NAME}': {e}")
+    spell_tokenizer = None
+    spell_model = None
+
+
+def has_excessive_repetition(text: str) -> bool:
+    """كشف التكرار غير الطبيعي للكلمات المتتالية"""
+    words = text.split()
+    if len(words) < 4:
+        return False
+    for i in range(len(words) - 1):
+        if words[i] == words[i + 1]:
+            return True
+    return False
+
+
+def apply_character_edits(text: str, pred_ids, id2label: dict) -> str:
+    """تطبيق تعديلات المحارف بحذر لتجنب التكرار أو تشويه النص"""
+    if not text:
+        return ""
+
+    non_space_indices = [i for i, ch in enumerate(text) if not ch.isspace()]
+    if not non_space_indices or not pred_ids:
+        return text
+
+    edit_map = {}
+    usable_len = min(len(pred_ids), len(non_space_indices))
+
+    for idx in range(usable_len):
+        label = str(id2label.get(int(pred_ids[idx]), id2label.get(str(pred_ids[idx]), "KEEP")))
+        # تجنب الإضافات التي قد تسبب تكراراً في الكلمات أو الحروف
+        if label.startswith("INSERT_BEFORE_") or label.startswith("INSERT_AFTER_"):
+            continue
+        edit_map[non_space_indices[idx]] = label
+
+    result_chars = []
+    for i, ch in enumerate(text):
+        edit = edit_map.get(i, "KEEP")
+        if edit == "DEL" or edit.startswith("DEL"):
+            continue
+        elif edit.startswith("REPLACE_"):
+            replacement = edit.replace("REPLACE_", "", 1).strip()
+            result_chars.append(replacement if replacement else ch)
+        else:
+            result_chars.append(ch)
+
+    rebuilt = "".join(result_chars).strip()
+    if not rebuilt or has_excessive_repetition(rebuilt):
+        return text
+    return rebuilt
+
+
+def correct_arabic_spelling(text: str) -> str:
+    """تصحيح الأخطاء الإملائية العربية بشكل عام عبر نموذج Hugging Face"""
+    if not text or not text.strip() or spell_model is None or spell_tokenizer is None:
+        return text
+
+    try:
+        inputs = spell_tokenizer(
+            text,
+            return_tensors="pt",
+            truncation=True,
+            max_length=512,
+        ).to(device)
+
+        with torch.no_grad():
+            outputs = spell_model(**inputs)
+            pred_ids = torch.argmax(outputs.logits, dim=-1).squeeze(0).detach().cpu().tolist()
+
+        id2label = getattr(spell_model.config, "id2label", None) or {}
+        if id2label:
+            corrected = apply_character_edits(text, pred_ids, id2label)
+            return corrected.strip() or text
+
+        return text
+    except Exception as e:
+        print(f"Spelling correction fallback due to: {e}")
+        return text
 
 
 def get_label_name(index: int) -> str:
@@ -371,9 +466,18 @@ async def analyze_chunk(
                 compression_ratio_threshold=2.2
             )
             raw_text = (result.get("text") or "").strip()
-            segment_text = clean_arabic_text(raw_text, normalize_letters=False)
+            corrected_raw = correct_arabic_spelling(raw_text)
+            segment_text = clean_arabic_text(corrected_raw, normalize_letters=False)
 
         turns, updated_last_speaker = split_sentences_with_speaker(segment_text, last_speaker)
+
+        # منع تكرار نفس الجملة المتتالية في المخرج
+        deduped_turns = []
+        for t in turns:
+            if not deduped_turns or deduped_turns[-1]["text"] != t["text"]:
+                deduped_turns.append(t)
+        turns = deduped_turns
+
         arabert_input = clean_arabic_text(
             f"{cumulative_text} {segment_text}".strip(),
             normalize_letters=True,
