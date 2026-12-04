@@ -165,9 +165,74 @@ def resample_to_16k(audio: np.ndarray, orig_sr: int) -> np.ndarray:
     return np.interp(new_indices, old_indices, audio).astype(np.float32)
 
 
-def split_sentences_with_speaker(text: str, last_speaker: str = "المتصل"):
+def detect_voice_change_points(audio: np.ndarray, sr: int = TARGET_SAMPLE_RATE):
+    """
+    تحليل مبسط لطبقات وخصائص الصوت (الطاقة، معدل العبور الصفري، والمركز الطيفي)
+    لاكتشاف مواضع التغير الملحوظ في الصوت داخل المقطع.
+    """
+    if audio is None or audio.size < sr * 2 or sr <= 0:
+        return []
+
+    win_sec = 1.2
+    win_len = max(1, int(round(win_sec * sr)))
+    num_windows = audio.shape[0] // win_len
+    if num_windows < 2:
+        return []
+
+    features = []
+    freqs = np.fft.rfftfreq(win_len, d=1.0 / sr)
+
+    for i in range(num_windows):
+        seg = audio[i * win_len : (i + 1) * win_len].astype(np.float32)
+        rms = float(np.sqrt(np.mean(seg ** 2) + 1e-10))
+
+        signs = np.sign(seg)
+        zcr = float(np.mean(np.abs(np.diff(signs)) > 0))
+
+        spectrum = np.abs(np.fft.rfft(seg * np.hanning(win_len))) + 1e-10
+        spec_centroid = float(np.sum(freqs * spectrum) / np.sum(spectrum))
+
+        features.append((rms, zcr, spec_centroid))
+
+    feat_arr = np.array(features, dtype=np.float64)
+    stds = np.std(feat_arr, axis=0)
+    stds = np.where(stds < 1e-6, 1.0, stds)
+    norm_feat = (feat_arr - np.mean(feat_arr, axis=0)) / stds
+
+    change_times = []
+    for i in range(1, num_windows):
+        # نركز على تغير طبقة/طيف الصوت والطاقة معاً
+        diff_score = float(np.linalg.norm(norm_feat[i] - norm_feat[i - 1]))
+        if diff_score >= 1.65:
+            change_times.append(round(i * win_sec, 2))
+
+    return change_times
+
+
+def has_voice_shift_between_sentences(
+    sentence_idx: int,
+    total_sentences: int,
+    chunk_duration: float,
+    voice_change_times: list,
+) -> bool:
+    """التحقق من وجود نقطة تغير صوتي قريبة من انتقال الجملة"""
+    if not voice_change_times or total_sentences <= 1 or chunk_duration <= 0:
+        return False
+
+    approx_time = (sentence_idx / float(total_sentences)) * chunk_duration
+    tolerance = max(1.5, chunk_duration / float(total_sentences))
+    return any(abs(t - approx_time) <= tolerance for t in voice_change_times)
+
+
+def split_sentences_with_speaker(
+    text: str,
+    last_speaker: str = "المتصل",
+    voice_change_times: list = None,
+    chunk_duration: float = CHUNK_DURATION_SEC,
+):
     """
     تقسيم النص عند انتهاء كل جملة وتحديد المتحدث (المتصل / المستقبل)
+    بالجمع بين السياق النصي ومؤشرات تغير الصوت
     """
     clean_text = text.strip()
     if not clean_text:
@@ -175,39 +240,72 @@ def split_sentences_with_speaker(text: str, last_speaker: str = "المتصل"):
 
     raw_parts = re.split(r"(?<=[؟?!.،])\s+", clean_text)
     sentences = [p.strip() for p in raw_parts if len(p.strip()) >= 2]
+    voice_change_times = voice_change_times or []
 
     receiver_starters = (
-        "ما", "لا", "نعم", "كيف", "لماذا", "متى", "أين", "اين", "من",
-        "ماذا", "كم", "هل", "حسنا", "حسناً", "تمام", "صحيح", "بالتأكيد",
-        "لا أعلم", "لا اعلم", "لم أفهم", "لم افهم", "كيف أحول", "كيف احول"
+        "ما", "لا", "نعم", "إيه", "ايه", "أيوه", "ايوه", "طيب", "تمام",
+        "حسنا", "حسناً", "صحيح", "بالتأكيد", "أبشر", "ابشر", "شكراً", "شكرا",
+        "يعطيك", "الله يعطيك", "لحظة", "ثواني", "كيف", "ليش", "وش",
+        "لماذا", "متى", "أين", "اين", "وين", "من", "ماذا", "كم", "هل",
+        "لا أعلم", "لا اعلم", "ما أدري", "ما ادري", "لم أفهم", "لم افهم",
+        "كيف أحول", "كيف احول"
     )
 
-    question_words = ("كيف", "لماذا", "متى", "أين", "اين", "من", "ماذا", "كم", "هل")
+    caller_starters = (
+        "معك", "أنا معك", "انا معك", "نحن من", "احنا من", "إحنا من",
+        "بخصوص", "نتصل بك", "نتواصل معك", "نطلب منك", "المطلوب منك",
+        "يجب عليك", "لازم تحول", "أرسل لي", "ارسل لي", "عطني", "اعطني"
+    )
+
+    question_words = ("كيف", "ليش", "وش", "لماذا", "متى", "أين", "اين", "وين", "من", "ماذا", "كم", "هل")
 
     turns = []
-    current_speaker = last_speaker
+    current_speaker = last_speaker if last_speaker in ("المتصل", "المستقبل") else "المتصل"
 
     for idx, sentence in enumerate(sentences):
         words = sentence.split()
-        has_question_word = sentence.startswith(receiver_starters) or any(
-            q in words for q in question_words
+        norm_first_two = " ".join(re.sub(r"[،,.؟?!؛:]+$", "", w) for w in words[:2])
+        norm_first_one = re.sub(r"[،,.؟?!؛:]+$", "", words[0]) if words else ""
+
+        starts_like_receiver = (
+            norm_first_two in receiver_starters
+            or norm_first_one in receiver_starters
+            or sentence.startswith(receiver_starters)
         )
-        is_short_receiver_turn = len(words) <= 9 and (
-            sentence.endswith(("؟", "?", "!")) or has_question_word
+        starts_like_caller = (
+            norm_first_two in caller_starters
+            or sentence.startswith(caller_starters)
+        )
+        has_question = sentence.endswith(("؟", "?")) or any(q in words for q in question_words)
+        is_receiver_reply = starts_like_receiver or (len(words) <= 7 and has_question)
+
+        voice_shifted = has_voice_shift_between_sentences(
+            sentence_idx=idx,
+            total_sentences=len(sentences),
+            chunk_duration=chunk_duration,
+            voice_change_times=voice_change_times,
         )
 
         if idx == 0:
-            if is_short_receiver_turn and last_speaker == "المتصل":
-                current_speaker = "المستقبل"
-            elif not is_short_receiver_turn and len(words) > 6 and last_speaker == "المستقبل":
+            if starts_like_caller:
                 current_speaker = "المتصل"
-            else:
-                current_speaker = last_speaker if idx > 0 else "المتصل"
+            elif is_receiver_reply and current_speaker == "المتصل":
+                current_speaker = "المستقبل"
+            elif voice_shifted and not starts_like_receiver and not starts_like_caller:
+                current_speaker = "المستقبل" if current_speaker == "المتصل" else "المتصل"
         else:
             prev_sentence = sentences[idx - 1]
-            if prev_sentence.endswith(("؟", "?")) or is_short_receiver_turn:
+            prev_ended_with_question = prev_sentence.endswith(("؟", "?"))
+
+            if starts_like_caller:
+                current_speaker = "المتصل"
+            elif is_receiver_reply:
+                current_speaker = "المستقبل"
+            elif prev_ended_with_question and len(words) <= 12:
                 current_speaker = "المستقبل" if current_speaker == "المتصل" else "المتصل"
-            elif current_speaker == "المستقبل" and len(words) > 8:
+            elif voice_shifted:
+                current_speaker = "المستقبل" if current_speaker == "المتصل" else "المتصل"
+            elif current_speaker == "المستقبل" and len(words) > 12 and not starts_like_receiver:
                 current_speaker = "المتصل"
 
         turns.append({
@@ -346,6 +444,7 @@ async def analyze_chunk(
             segment_audio = np.mean(segment_audio, axis=1)
 
         segment_audio = resample_to_16k(segment_audio, samplerate)
+        voice_change_times = detect_voice_change_points(segment_audio, TARGET_SAMPLE_RATE)
 
         segment_text = ""
         if segment_audio.size > 0:
@@ -362,7 +461,13 @@ async def analyze_chunk(
             raw_text = (result.get("text") or "").strip()
             segment_text = clean_arabic_text(raw_text, normalize_letters=False)
 
-        turns, updated_last_speaker = split_sentences_with_speaker(segment_text, last_speaker)
+        actual_chunk_duration = max(0.1, end_sec - start_sec)
+        turns, updated_last_speaker = split_sentences_with_speaker(
+            segment_text,
+            last_speaker=last_speaker,
+            voice_change_times=voice_change_times,
+            chunk_duration=actual_chunk_duration,
+        )
 
         # منع تكرار نفس الجملة المتتالية في المخرج
         deduped_turns = []
@@ -380,8 +485,9 @@ async def analyze_chunk(
 
         rounded_probs = {k: round(v, 3) for k, v in label_probs.items()}
         print(
-            f"[Chunk {chunk_index}] Text: {repr(segment_text)} | "
-            f"Tactics: {tactics} | Risk: {risk_percentage}% | Probs: {rounded_probs}"
+            f"[Chunk {chunk_index}] VoiceShifts: {voice_change_times} | "
+            f"Text: {repr(segment_text)} | Tactics: {tactics} | "
+            f"Risk: {risk_percentage}% | Probs: {rounded_probs}"
         )
 
         return {
